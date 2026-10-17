@@ -112,6 +112,36 @@ void loop() {
 The controller receives distance data from its four ultrasonic sensors before
 encoding the readings on the display signal.
 
+## Multiple controllers or displays
+
+Create one object per device, using a separate signal pin for each. Up to
+`ParkingController::MAX_INSTANCES` (8) controllers can receive at once, limited
+by the board's available interrupt-capable pins. Each controller has its own
+decoder, unread frame, and invalid-frame counter. Call `read()` on each
+controller in `loop()`; see [MultipleControllers](examples/MultipleControllers/MultipleControllers.ino).
+
+`begin()` returns `false` if the pin does not support interrupts, another active
+controller uses the same interrupt, or all eight receiver slots are occupied.
+Calling `begin()` again on an active controller is harmless. `end()` or
+destruction releases only that controller's interrupt and slot; it can then be
+started again. Controller objects cannot be copied or moved because their
+interrupt callbacks refer to their addresses. Call lifecycle methods from
+`setup()`/`loop()`, rather than concurrently from different tasks or interrupts.
+
+Displays already keep their readings, enable flag, and refresh interval per
+object. Call `begin()` and `update()` for each display; see
+[MultipleDisplays](examples/MultipleDisplays/MultipleDisplays.ino). There is no
+fixed display-instance limit in the library. Transmissions run sequentially,
+and each `update()` that sends a frame blocks for about 12.6 ms, so adding
+displays increases the time spent refreshing them.
+
+Controllers and displays can also be declared in the same sketch on separate
+pins, but display transmission disables interrupts for the entire frame to
+preserve pulse timing. Incoming controller edges during that time are lost,
+which can cause discarded or missed controller frames. Continuous reception
+while transmitting requires hardware-assisted transmission or a separate MCU;
+this library's blocking transmitter does not provide that guarantee.
+
 ## Protocol
 
 The protocol is a one-wire, pulse-width-encoded signal. The line is normally

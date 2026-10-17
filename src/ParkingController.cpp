@@ -11,10 +11,17 @@ const uint32_t LONG_MIN_US = 151;
 const uint32_t LONG_MAX_US = 280;
 }
 
-ParkingController *ParkingController::_activeReceiver = nullptr;
+ParkingController *volatile ParkingController::_receivers[MAX_INSTANCES] = {};
+
+void (*const ParkingController::_interruptHandlers[MAX_INSTANCES])() = {
+    interruptHandler0, interruptHandler1, interruptHandler2, interruptHandler3,
+    interruptHandler4, interruptHandler5, interruptHandler6, interruptHandler7,
+};
 
 ParkingController::ParkingController(uint8_t pin)
     : _pin(pin),
+      _interruptNumber(NOT_AN_INTERRUPT),
+      _slot(-1),
       _state(WAIT_SYNC_HIGH),
       _lastEdgeUs(0),
       _workingBits(0),
@@ -24,24 +31,56 @@ ParkingController::ParkingController(uint8_t pin)
       _frameAvailable(false),
       _invalidFrames(0) {}
 
+ParkingController::~ParkingController() {
+    end();
+}
+
 bool ParkingController::begin(uint8_t inputMode) {
-    if (_activeReceiver != nullptr && _activeReceiver != this) {
+    if (_slot >= 0) {
+        return true;
+    }
+
+    const int interruptNumber = digitalPinToInterrupt(_pin);
+    if (interruptNumber == NOT_AN_INTERRUPT) {
+        return false;
+    }
+
+    int8_t freeSlot = -1;
+    for (uint8_t slot = 0; slot < MAX_INSTANCES; ++slot) {
+        ParkingController *receiver = _receivers[slot];
+        if (receiver != nullptr) {
+            if (receiver->_interruptNumber == interruptNumber) {
+                return false;
+            }
+        } else if (freeSlot < 0) {
+            freeSlot = static_cast<int8_t>(slot);
+        }
+    }
+    if (freeSlot < 0) {
         return false;
     }
 
     pinMode(_pin, inputMode);
     resetFrame();
+    _frameAvailable = false;
     _lastEdgeUs = micros();
-    _activeReceiver = this;
-    attachInterrupt(digitalPinToInterrupt(_pin), interruptHandler, CHANGE);
+    _interruptNumber = interruptNumber;
+    _slot = freeSlot;
+    _receivers[_slot] = this;
+    attachInterrupt(_interruptNumber, _interruptHandlers[_slot], CHANGE);
     return true;
 }
 
 void ParkingController::end() {
-    detachInterrupt(digitalPinToInterrupt(_pin));
-    if (_activeReceiver == this) {
-        _activeReceiver = nullptr;
+    if (_slot < 0) {
+        return;
     }
+    detachInterrupt(_interruptNumber);
+    _receivers[_slot] = nullptr;
+    _slot = -1;
+    _interruptNumber = NOT_AN_INTERRUPT;
+    _frameAvailable = false;
+    resetFrame();
 }
 
 bool ParkingController::available() const {
@@ -88,9 +127,20 @@ float ParkingController::toMeters(uint8_t tenths) {
     return isNoReading(tenths) ? NAN : tenths / 10.0f;
 }
 
-void IRAM_ATTR ParkingController::interruptHandler() {
-    if (_activeReceiver != nullptr) {
-        _activeReceiver->handleEdge();
+// Use ordinary functions: ESP32 toolchains can ignore IRAM_ATTR on templates.
+void IRAM_ATTR ParkingController::interruptHandler0() { dispatchInterrupt(0); }
+void IRAM_ATTR ParkingController::interruptHandler1() { dispatchInterrupt(1); }
+void IRAM_ATTR ParkingController::interruptHandler2() { dispatchInterrupt(2); }
+void IRAM_ATTR ParkingController::interruptHandler3() { dispatchInterrupt(3); }
+void IRAM_ATTR ParkingController::interruptHandler4() { dispatchInterrupt(4); }
+void IRAM_ATTR ParkingController::interruptHandler5() { dispatchInterrupt(5); }
+void IRAM_ATTR ParkingController::interruptHandler6() { dispatchInterrupt(6); }
+void IRAM_ATTR ParkingController::interruptHandler7() { dispatchInterrupt(7); }
+
+void IRAM_ATTR ParkingController::dispatchInterrupt(uint8_t slot) {
+    ParkingController *receiver = _receivers[slot];
+    if (receiver != nullptr) {
+        receiver->handleEdge();
     }
 }
 
