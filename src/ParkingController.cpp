@@ -1,5 +1,11 @@
 #include "ParkingController.h"
 
+#if defined(ARDUINO_ARCH_ESP32) || defined(ESP32)
+#include <driver/gpio.h>
+#endif
+
+using ParkingSensorDetail::CriticalSection;
+
 namespace {
 const uint32_t SYNC_HIGH_MIN_US = 1500;
 const uint32_t SYNC_HIGH_MAX_US = 2400;
@@ -12,6 +18,7 @@ const uint32_t LONG_MAX_US = 280;
 }
 
 ParkingController *volatile ParkingController::_receivers[MAX_INSTANCES] = {};
+ParkingSensorDetail::Mutex ParkingController::_registryMutex;
 
 void (*const ParkingController::_interruptHandlers[MAX_INSTANCES])() = {
     interruptHandler0, interruptHandler1, interruptHandler2, interruptHandler3,
@@ -29,7 +36,10 @@ ParkingController::ParkingController(uint8_t pin)
       _currentBit(false),
       _pendingWireBytes{NO_READING, NO_READING, NO_READING, NO_READING},
       _frameAvailable(false),
-      _invalidFrames(0) {}
+      _hasFrame(false),
+      _receivedFrames(0),
+      _invalidFrames(0),
+      _lastFrameMs(0) {}
 
 ParkingController::~ParkingController() {
     end();
@@ -40,10 +50,10 @@ bool ParkingController::begin(uint8_t inputMode) {
         return true;
     }
 
-    const int interruptNumber = digitalPinToInterrupt(_pin);
-    if (interruptNumber == NOT_AN_INTERRUPT) {
+    if (!isValidPin(_pin)) {
         return false;
     }
+    const int interruptNumber = interruptKey(_pin);
 
     int8_t freeSlot = -1;
     for (uint8_t slot = 0; slot < MAX_INSTANCES; ++slot) {
@@ -62,12 +72,18 @@ bool ParkingController::begin(uint8_t inputMode) {
 
     pinMode(_pin, inputMode);
     resetFrame();
-    _frameAvailable = false;
+    {
+        CriticalSection lock(_frameMutex);
+        clearCapture();
+    }
     _lastEdgeUs = micros();
     _interruptNumber = interruptNumber;
     _slot = freeSlot;
-    _receivers[_slot] = this;
-    attachInterrupt(_interruptNumber, _interruptHandlers[_slot], CHANGE);
+    {
+        CriticalSection lock(_registryMutex);
+        _receivers[_slot] = this;
+    }
+    attachInterrupt(digitalPinToInterrupt(_pin), _interruptHandlers[_slot], CHANGE);
     return true;
 }
 
@@ -75,44 +91,106 @@ void ParkingController::end() {
     if (_slot < 0) {
         return;
     }
-    detachInterrupt(_interruptNumber);
-    _receivers[_slot] = nullptr;
+    // Detach may wait for an ISR. Hold neither mutex while calling it.
+    detachInterrupt(digitalPinToInterrupt(_pin));
+    {
+        // Dispatch holds this mutex through handleEdge(). Acquiring it drains
+        // any in-flight callback before the object or its slot can be reused.
+        CriticalSection lock(_registryMutex);
+        _receivers[_slot] = nullptr;
+    }
     _slot = -1;
     _interruptNumber = NOT_AN_INTERRUPT;
-    _frameAvailable = false;
+    {
+        CriticalSection lock(_frameMutex);
+        _frameAvailable = false;
+    }
     resetFrame();
 }
 
+bool ParkingController::isRunning() const {
+    return _slot >= 0;
+}
+
+int ParkingController::interruptKey(uint8_t pin) {
+#if defined(ARDUINO_ARCH_ESP32) || defined(ESP32)
+    // The Arduino APIs take board pin numbers; the IDF mask takes actual GPIOs.
+#if defined(digitalPinToGPIONumber) || defined(BOARD_HAS_PIN_REMAP)
+    return digitalPinToGPIONumber(pin);
+#else
+    return pin;
+#endif
+#else
+    return digitalPinToInterrupt(pin);
+#endif
+}
+
+bool ParkingController::isValidPin(uint8_t pin) {
+#if defined(ARDUINO_ARCH_ESP32) || defined(ESP32)
+    const int gpio = interruptKey(pin);
+    // Check the range first: GPIO_IS_VALID_GPIO may shift by its argument.
+    if (gpio < 0 || gpio >= GPIO_NUM_MAX || !GPIO_IS_VALID_GPIO(gpio)) {
+        return false;
+    }
+#endif
+    return digitalPinToInterrupt(pin) != NOT_AN_INTERRUPT;
+}
+
+bool ParkingController::setPin(uint8_t pin) {
+    if (isRunning() || !isValidPin(pin)) {
+        return false;
+    }
+    _pin = pin;
+    return true;
+}
+
 bool ParkingController::available() const {
+    CriticalSection lock(_frameMutex);
     return _frameAvailable;
 }
 
 bool ParkingController::read(ParkingControllerFrame &frame) {
-    noInterrupts();
+    CriticalSection lock(_frameMutex);
     if (!_frameAvailable) {
-        interrupts();
         return false;
     }
-
-    const uint8_t sensorA = _pendingWireBytes[0];
-    const uint8_t sensorD = _pendingWireBytes[1];
-    const uint8_t sensorC = _pendingWireBytes[2];
-    const uint8_t sensorB = _pendingWireBytes[3];
+    frame = copyFrame();
     _frameAvailable = false;
-    interrupts();
-
-    frame.sensorA = sensorA;
-    frame.sensorB = sensorB;
-    frame.sensorC = sensorC;
-    frame.sensorD = sensorD;
     return true;
 }
 
 uint32_t ParkingController::invalidFrameCount() const {
-    noInterrupts();
-    const uint32_t count = _invalidFrames;
-    interrupts();
-    return count;
+    CriticalSection lock(_frameMutex);
+    return _invalidFrames;
+}
+
+ParkingControllerFrame ParkingController::copyFrame() const {
+    return {_pendingWireBytes[0], _pendingWireBytes[3],
+            _pendingWireBytes[2], _pendingWireBytes[1]};
+}
+
+ParkingControllerSnapshot ParkingController::snapshot() const {
+    CriticalSection lock(_frameMutex);
+    return {copyFrame(), _receivedFrames, _invalidFrames, _lastFrameMs, _hasFrame};
+}
+
+bool ParkingController::resetStatistics() {
+    if (isRunning()) {
+        return false;
+    }
+    CriticalSection lock(_frameMutex);
+    _receivedFrames = 0;
+    _invalidFrames = 0;
+    return true;
+}
+
+void ParkingController::clearCapture() {
+    for (uint8_t i = 0; i < 4; ++i) {
+        _pendingWireBytes[i] = NO_READING;
+    }
+    _frameAvailable = false;
+    _hasFrame = false;
+    _lastFrameMs = 0;
 }
 
 bool ParkingController::isClose(uint8_t tenths) {
@@ -138,6 +216,7 @@ void IRAM_ATTR ParkingController::interruptHandler6() { dispatchInterrupt(6); }
 void IRAM_ATTR ParkingController::interruptHandler7() { dispatchInterrupt(7); }
 
 void IRAM_ATTR ParkingController::dispatchInterrupt(uint8_t slot) {
+    CriticalSection lock(_registryMutex, true);
     ParkingController *receiver = _receivers[slot];
     if (receiver != nullptr) {
         receiver->handleEdge();
@@ -161,8 +240,7 @@ void IRAM_ATTR ParkingController::handleEdge() {
             if (level && duration >= SYNC_LOW_MIN_US && duration <= SYNC_LOW_MAX_US) {
                 _state = WAIT_LEAD_HIGH;
             } else {
-                ++_invalidFrames;
-                resetFrame();
+                rejectEdge(level, duration);
             }
             break;
 
@@ -172,15 +250,13 @@ void IRAM_ATTR ParkingController::handleEdge() {
                 _bitCount = 0;
                 _state = WAIT_DATA_LOW;
             } else {
-                ++_invalidFrames;
-                resetFrame();
+                rejectEdge(level, duration);
             }
             break;
 
         case WAIT_DATA_LOW:
             if (!level || (!isShort(duration) && !isLong(duration))) {
-                ++_invalidFrames;
-                resetFrame();
+                rejectEdge(level, duration);
                 break;
             }
 
@@ -191,23 +267,39 @@ void IRAM_ATTR ParkingController::handleEdge() {
 
         case WAIT_DATA_HIGH:
             if (level || (_currentBit ? !isLong(duration) : !isShort(duration))) {
-                ++_invalidFrames;
-                resetFrame();
+                rejectEdge(level, duration);
                 break;
             }
 
             ++_bitCount;
             if (_bitCount == 32) {
-                _pendingWireBytes[0] = static_cast<uint8_t>(_workingBits >> 24);
-                _pendingWireBytes[1] = static_cast<uint8_t>(_workingBits >> 16);
-                _pendingWireBytes[2] = static_cast<uint8_t>(_workingBits >> 8);
-                _pendingWireBytes[3] = static_cast<uint8_t>(_workingBits);
-                _frameAvailable = true;
+                {
+                    CriticalSection lock(_frameMutex, true);
+                    _pendingWireBytes[0] = static_cast<uint8_t>(_workingBits >> 24);
+                    _pendingWireBytes[1] = static_cast<uint8_t>(_workingBits >> 16);
+                    _pendingWireBytes[2] = static_cast<uint8_t>(_workingBits >> 8);
+                    _pendingWireBytes[3] = static_cast<uint8_t>(_workingBits);
+                    ++_receivedFrames;
+                    _lastFrameMs = millis();
+                    _hasFrame = true;
+                    _frameAvailable = true;
+                }
                 resetFrame();
             } else {
                 _state = WAIT_DATA_LOW;
             }
             break;
+    }
+}
+
+void IRAM_ATTR ParkingController::rejectEdge(bool level, uint32_t durationUs) {
+    {
+        CriticalSection lock(_frameMutex, true);
+        ++_invalidFrames;
+    }
+    resetFrame();
+    if (!level && durationUs >= SYNC_HIGH_MIN_US && durationUs <= SYNC_HIGH_MAX_US) {
+        _state = WAIT_SYNC_LOW;
     }
 }
 

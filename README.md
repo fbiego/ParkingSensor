@@ -112,6 +112,60 @@ void loop() {
 The controller receives distance data from its four ultrasonic sensors before
 encoding the readings on the display signal.
 
+### Snapshots and capture statistics (2.1.0)
+
+`read()` consumes the unread-frame flag. Use `snapshot()` to retain access to
+the latest frame and its capture metadata without consuming anything:
+
+```cpp
+const ParkingControllerSnapshot capture = controller.snapshot();
+if (capture.hasFrame) {
+    const uint32_t ageMs = static_cast<uint32_t>(millis() - capture.lastFrameMs);
+    // capture.frame.sensorA / sensorB / sensorC / sensorD: raw tenths of a metre
+    // capture.receivedFrames: every complete frame, including unread overwrites
+    // capture.invalidFrames: rejected decoding candidates
+}
+```
+
+The readings, counters, timestamp, and `hasFrame` are copied together under one
+lock. `available()`, `read()`, and `invalidFrameCount()` use the same lock.
+An unread frame may be overwritten by a newer one; reception does not queue
+frames. `snapshot()` remains valid after `read()` consumes that frame. The
+timestamp is `millis()` at capture in the ISR, and zero is a valid timestamp:
+use `hasFrame`, rather than testing the timestamp, to detect the first capture.
+Take the snapshot before reading the current time when calculating age.
+Timestamps and counters are wrapping `uint32_t` values.
+
+Before the first start, readings are `NO_READING`, counters and timestamp are
+zero, and `hasFrame` is false. Active `begin()` is idempotent. `end()` clears
+unread availability but retains the last snapshot for inspection. Each
+successful restart clears readings, timestamp, and `hasFrame`; both counters
+survive stop/start. `resetStatistics()` clears only the two counters and returns
+`false` while running. See [ControllerSnapshot](examples/ControllerSnapshot/ControllerSnapshot.ino).
+
+For live pin changes, call `end()`, `setPin(newPin)`, optionally
+`resetStatistics()`, and then `begin()`, checking each Boolean result. `setPin()`
+only succeeds while stopped and validates the pin; conflicts with other active
+receivers are checked by `begin()`. `isRunning()` reports reception lifecycle
+state. `begin(inputMode)` still takes an input mode, not a pin number.
+
+On ESP32, a per-instance spinlock protects publication and task access across
+cores. A separate dispatch lock drains in-flight callbacks during teardown;
+no lock is held while detaching the interrupt. ESP32 pins are checked against
+the chip's actual GPIO mask, accounting for Arduino board pin remapping.
+`begin()` still uses Arduino's void `attachInterrupt()` API, so a successful
+result validates configuration and reserves a slot but cannot report a GPIO
+interrupt-service installation failure.
+
+AVR, ARM, ESP8266, and RISC-V receivers preserve the prior interrupt mask for
+single-core access. Other targets fall back to local interrupt masking in task
+accessors and must call them with interrupts enabled. Cross-core synchronization
+is provided specifically for ESP32. All controller lifecycle methods, including
+`isRunning()`, must be serialized in one owner task; other tasks may read
+snapshots while the object is alive. Stop those task accesses before destroying
+the object. Signal timing, stale thresholds, sensor mapping, power control,
+persistent settings, and transports remain application responsibilities.
+
 ## Multiple controllers or displays
 
 Create one object per device, using a separate signal pin for each. Up to
@@ -209,4 +263,7 @@ LOW gap between transmitted frames.
 
 The receiver accepts some timing variation: 1500-2400 us for sync HIGH,
 700-1300 us for sync LOW, 50-150 us for a short pulse, and 151-280 us for a
-long pulse. A frame with an invalid pulse pair is discarded.
+long pulse. A frame with an invalid pulse pair is discarded. If its rejecting
+falling edge also ends a valid sync HIGH, that edge starts the next candidate
+immediately. Idle noise before a sync HIGH is not counted as invalid. Invalid
+counts measure rejected decoding candidates, rather than physical frames.

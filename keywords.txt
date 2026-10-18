@@ -9,6 +9,7 @@
 ParkingDisplay	KEYWORD1
 ParkingController	KEYWORD1
 ParkingControllerFrame	KEYWORD1
+ParkingControllerSnapshot	KEYWORD1
 
 #######################################
 # Methods and Functions (KEYWORD2)
@@ -19,6 +20,10 @@ end	KEYWORD2
 available	KEYWORD2
 read	KEYWORD2
 invalidFrameCount	KEYWORD2
+snapshot	KEYWORD2
+resetStatistics	KEYWORD2
+setPin	KEYWORD2
+isRunning	KEYWORD2
 isClose	KEYWORD2
 isNoReading	KEYWORD2
 toMeters	KEYWORD2

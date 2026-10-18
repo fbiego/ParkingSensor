@@ -1,6 +1,6 @@
 {
   "name": "ParkingSensor2",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Driver and controller decoder for a four-sensor ultrasonic parking display",
   "keywords": "ultrasonic, parking, sensor, controller, decoder",
   "repository":
@@ -20,6 +20,6 @@
   "platforms": "*",
   "headers": ["ParkingDisplay.h", "ParkingController.h"],
   "export": {
-    "exclude": ["tests"]
+    "exclude": ["tests", "images"]
   }
 }
